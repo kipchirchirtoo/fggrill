@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import { supabase } from '../config/supabase';
 import db from '../db';
 import { AppError } from '../middleware/errorHandler';
+import { duplicateSubmitGuard } from '../utils/duplicateSubmitGuard';
 import { logger } from '../utils/logger';
 import { billCache } from '../utils/bill-cache';
 import notificationService from '../services/notification.service';
@@ -2296,12 +2297,19 @@ export const getBarCaptainOrders = async (req: Request, res: Response, next: Nex
         .select('*')
         .in('shift_id', barShiftIds)
         .or('status.eq.open,status.eq.voided,payment_status.eq.voided,void_request_status.in.(pending,approved),kitchen_status.in.(void_requested,cancelled,voided,pending,preparing,ready,recalled)')
-        .order('created_at', { ascending: true })
+        // NEWEST first, then reversed below. Bar orders keep kitchen_status 'pending' even after
+        // they are paid, so every order in the 36h lookback matches this filter. Oldest-first with
+        // a 500 cap cut off the NEWEST orders once a busy bar passed 500 in the window (Litein:
+        // 526), so new captain orders never reached the printer. Newest-first keeps the cap safe.
+        .order('created_at', { ascending: false })
         .limit(500);
 
       if (posOrdersError) throw posOrdersError;
 
       logger.info(`getBarCaptainOrders - Found ${posOrders?.length || 0} orders before filtering`);
+
+      // Clients (and the print queue) expect oldest -> newest.
+      (posOrders || []).reverse();
 
       barOrders = (posOrders || []).map((order: any) => {
         const shift = shiftsById.get(order.shift_id) || {};
@@ -3043,7 +3051,7 @@ export const getShiftOrders = async (req: Request, res: Response, next: NextFunc
   }
 };
 
-export const recordShiftOrder = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+const recordShiftOrderCore = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     assertUser(req);
     const { shiftId } = req.params;
@@ -3151,6 +3159,39 @@ export const recordShiftOrder = async (req: Request, res: Response, next: NextFu
     next(error);
   }
 };
+
+// ── Duplicate-submit guard ─────────────────────────────────────────────────
+// A double tap / touchscreen double-touch / client retry sends the SAME order twice within a
+// fraction of a second (Litein: pairs 0.06-0.3 s apart) and each copy used to become its own
+// order: two captain orders, two customer bills, double stock and double payments. An identical
+// submission (same shift, same user, same items and context) inside a few seconds is now
+// answered with the FIRST order instead. See utils/duplicateSubmitGuard.ts.
+const orderSubmissionKey = (req: Request): string | null => {
+  const items = (Array.isArray(req.body?.items) ? req.body.items : []) as Array<Record<string, any>>;
+  if (!items.length) return null;
+  const itemSig = items
+    .map((item) => `${item.outlet_item_id ?? item.id ?? item.name ?? item.item_name ?? ''}x${numberValue(item.quantity ?? item.qty ?? 1)}`)
+    .sort()
+    .join('|');
+  return [
+    req.params.shiftId,
+    (req as any).user?.id,
+    itemSig,
+    String(req.body?.customer_name ?? '').trim().toLowerCase(),
+    String(req.body?.table_number ?? '').trim().toLowerCase(),
+    String(req.body?.room_number ?? '').trim().toLowerCase(),
+    String(req.body?.order_type ?? '').trim().toLowerCase(),
+    String(req.body?.master_bill_id ?? ''),
+    String(req.body?.waiter_id ?? ''),
+    // A client that sends its own order number is explicitly distinguishing orders.
+    String(req.body?.order_number ?? ''),
+  ].join('#');
+};
+
+export const recordShiftOrder = duplicateSubmitGuard(recordShiftOrderCore, orderSubmissionKey, {
+  windowMs: 4000,
+  label: 'recordShiftOrder',
+});
 
 export const getShiftOrder = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {

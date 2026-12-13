@@ -651,21 +651,24 @@ router.get('/kitchen/orders',
           // a fresh one on the same line.
           const posOrderIds = (posOrders || []).map((o: any) => o.id);
           const itemVoidsByOrder: Record<string, Record<number, any>> = {};
-          if (posOrderIds.length) {
+          // Chunked: a busy branch has hundreds of order ids and one .in() with all of them
+          // makes the request URL too long ("Bad Request"), so item voids silently vanished
+          // from the kitchen display (seen at Litein).
+          for (let i = 0; i < posOrderIds.length; i += 100) {
             const { data: itemVoidRows, error: itemVoidError } = await supabase
               .from('pos_item_void_requests')
               .select('order_id, item_index, item_name, qty_to_void, reason, status, created_at')
-              .in('order_id', posOrderIds)
+              .in('order_id', posOrderIds.slice(i, i + 100))
               .gte('created_at', stopSignalSince);
             if (itemVoidError) {
               console.warn('Failed to fetch item void requests for kitchen display:', itemVoidError.message);
-            } else {
-              for (const row of (itemVoidRows || [])) {
-                const byItem = itemVoidsByOrder[row.order_id] || (itemVoidsByOrder[row.order_id] = {});
-                const existing = byItem[row.item_index];
-                if (!existing || new Date(row.created_at).getTime() > new Date(existing.created_at).getTime()) {
-                  byItem[row.item_index] = row;
-                }
+              continue;
+            }
+            for (const row of (itemVoidRows || [])) {
+              const byItem = itemVoidsByOrder[row.order_id] || (itemVoidsByOrder[row.order_id] = {});
+              const existing = byItem[row.item_index];
+              if (!existing || new Date(row.created_at).getTime() > new Date(existing.created_at).getTime()) {
+                byItem[row.item_index] = row;
               }
             }
           }

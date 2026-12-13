@@ -34015,6 +34015,44 @@ class _KitchenShiftConfigSectionState
                             ),
                           ],
                         ),
+                        if (currentMode == 'TWO_SHIFT') ...[
+                          const SizedBox(height: 20),
+                          const Divider(),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              const Icon(Icons.schedule, size: 22),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      'Shift A ends and Shift B starts at ${config.cutoverTime} (East Africa Time)',
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.w600),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      'Shifts open and switch automatically: Shift A opens when the restaurant/reception cashier shift is open and the kitchen stocktake is submitted. At this time Shift A closes with expected stock and Shift B starts. Shift B ends when that cashier shift closes. Standard time is 15:30.',
+                                      style: TextStyle(
+                                          color: Colors.grey[700],
+                                          fontSize: 12.5),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              OutlinedButton.icon(
+                                icon: const Icon(Icons.edit_calendar),
+                                label: const Text('Change time'),
+                                onPressed: _isSaving
+                                    ? null
+                                    : () => _pickCutoverTime(config.cutoverTime),
+                              ),
+                            ],
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -34027,10 +34065,33 @@ class _KitchenShiftConfigSectionState
     );
   }
 
-  Future<void> _applyConfig(String mode) async {
+  Future<void> _pickCutoverTime(String current) async {
+    final parts = current.split(':');
+    final initial = TimeOfDay(
+      hour: int.tryParse(parts.isNotEmpty ? parts[0] : '') ?? 15,
+      minute: int.tryParse(parts.length > 1 ? parts[1] : '') ?? 30,
+    );
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: initial,
+      helpText: 'Shift A to Shift B changeover time',
+      builder: (ctx, child) => MediaQuery(
+        data: MediaQuery.of(ctx).copyWith(alwaysUse24HourFormat: true),
+        child: child ?? const SizedBox.shrink(),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    final hhmm =
+        '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+    await _applyConfig('TWO_SHIFT', cutoverTime: hhmm);
+  }
+
+  Future<void> _applyConfig(String mode, {String? cutoverTime}) async {
     setState(() => _isSaving = true);
     try {
-      await ref.read(kitchenRepositoryProvider).configureShiftMode(mode);
+      await ref
+          .read(kitchenRepositoryProvider)
+          .configureShiftMode(mode, cutoverTime: cutoverTime);
       ref.invalidate(shiftConfigProvider);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(

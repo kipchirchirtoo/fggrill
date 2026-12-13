@@ -336,7 +336,10 @@ class KitchenRepository {
     }
   }
 
-  Future<void> configureShiftMode(String shiftMode) async {
+  /// [cutoverTime] is the two-shift handover time as 24-hour "HH:MM" (Nairobi);
+  /// the server keeps the branch's current time when it is omitted.
+  Future<void> configureShiftMode(String shiftMode,
+      {String? cutoverTime}) async {
     try {
       final branchId = await _branchId;
       if (branchId == null) {
@@ -345,6 +348,7 @@ class KitchenRepository {
       await _dio.post('/kitchen/shifts/shift-mode', data: {
         'branch_id': branchId,
         'shift_mode': shiftMode,
+        if (cutoverTime != null) 'cutover_time': cutoverTime,
       });
     } on DioException catch (e) {
       throw Exception(_errorMessage(e));

@@ -4,7 +4,7 @@ import { logger } from '../utils/logger';
 import { AppError } from '../middleware/errorHandler';
 import { creditOutletItemStock, updateBranchStock } from '../services/branch-inventory.service';
 import { normalizeQty } from '../utils/unitNormalization';
-import { getActiveShiftMode } from '../services/shiftConfigService';
+import { getActiveShiftMode, getShiftConfig, isValidCutoverTime, DEFAULT_CUTOVER_TIME } from '../services/shiftConfigService';
 import db from '../db';
 import { applyBranchFilter, isGlobalRole } from '../utils/branchIsolation';
 import { buildBreakfastPaxSnapshot, todayInNairobi } from '../services/receptionStayState.service';
@@ -167,7 +167,7 @@ export async function getCashierShiftStartTimestamp(branchId: number, cashierShi
     return defaultSince;
 }
 
-type OpeningSeedItem = {
+export type OpeningSeedItem = {
     sku: string;
     name: string;
     unit: string;
@@ -175,7 +175,7 @@ type OpeningSeedItem = {
     quantity: number;
 };
 
-async function createKitchenShiftFromOpeningSeed(params: {
+export async function createKitchenShiftFromOpeningSeed(params: {
     branchId: number;
     businessDate: string;
     shiftType: string;
@@ -676,7 +676,7 @@ async function getBreakfastPaxControl(branchId: number, date: string) {
     };
 }
 
-async function getSubmittedKitchenOpeningStocktake(
+export async function getSubmittedKitchenOpeningStocktake(
     branchId: number,
     businessDate: string,
     shift: 'A' = 'A'
@@ -4105,19 +4105,8 @@ export const getActiveShiftModeHandler = asyncWrap(async (req: AuthenticatedRequ
         throw new AppError('BRANCH_SCOPE_VIOLATION: Non-global users cannot query another branch_id', 403);
     }
 
-    const mode = await getActiveShiftMode(branchId);
-    if (!mode) {
-        res.json({
-            success: true,
-            data: {
-                enabled: false,
-                reason: 'KITCHEN_SESSIONS_NOT_CONFIGURED',
-                shift_mode: null,
-                effective_from: new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Nairobi' })
-            }
-        });
-        return;
-    }
+    const shiftConfig = await getShiftConfig(branchId);
+    const mode = shiftConfig.mode;
 
     const businessDate = todayInNairobi();
     const openingStocktake = await getSubmittedKitchenOpeningStocktake(branchId, businessDate, 'A');
@@ -4126,6 +4115,9 @@ export const getActiveShiftModeHandler = asyncWrap(async (req: AuthenticatedRequ
         data: {
             enabled: true,
             shift_mode: mode,
+            // TWO_SHIFT: Shift A until this time (Nairobi), Shift B after it, all automatic.
+            cutover_time: shiftConfig.cutoverTime,
+            automatic_shifts: mode === 'TWO_SHIFT',
             effective_from: businessDate,
             opening_stocktake_required: true,
             opening_stocktake_shift: 'A',
@@ -4156,28 +4148,77 @@ export const configureShiftModeHandler = asyncWrap(async (req: AuthenticatedRequ
     const branchId = Number(req.body.branch_id || req.user?.branch_id);
     if (!branchId) throw new AppError('branch_id required', 400);
     const { shift_mode } = req.body;
-    
+
     if (shift_mode !== 'SINGLE_SHIFT' && shift_mode !== 'TWO_SHIFT') {
         throw new AppError('shift_mode must be SINGLE_SHIFT or TWO_SHIFT', 400);
     }
-    
+
     const userRole = req.user?.role || '';
     if (!['super_admin', 'director', 'general_manager', 'hr_manager', 'branch_manager', 'branch_accountant', 'branch_storekeeper', 'storekeeper', 'central_storekeeper', 'kitchen_operations'].includes(userRole)) {
         throw new AppError('Not authorized to configure shift mode', 403);
     }
 
-    const { error } = await supabase
+    // A branch user may only configure their own branch.
+    const configIsGlobal = ['super_admin', 'director', 'general_manager', 'hr_manager', 'central_storekeeper'].includes(userRole);
+    if (!configIsGlobal && Number(req.user?.branch_id) !== branchId) {
+        throw new AppError('BRANCH_SCOPE_VIOLATION: You can only configure kitchen shifts for your own branch', 403);
+    }
+
+    // Automatic Shift A/B cutover time (Nairobi). Standard is 15:30; each branch can change it.
+    const requestedCutover = req.body.cutover_time;
+    if (requestedCutover !== undefined && requestedCutover !== null && !isValidCutoverTime(requestedCutover)) {
+        throw new AppError('cutover_time must be a 24-hour HH:MM time such as 15:30', 400);
+    }
+
+    const currentConfig = await getShiftConfig(branchId);
+    const cutoverTime = isValidCutoverTime(requestedCutover) ? String(requestedCutover).trim() : currentConfig.cutoverTime;
+
+    // Switching the mode (or moving the cutover) while a kitchen shift is running would
+    // split that shift's day in two, so it has to wait until the kitchen shift is closed.
+    if (shift_mode !== currentConfig.mode || cutoverTime !== currentConfig.cutoverTime) {
+        const { data: openKitchenShifts } = await supabase
+            .from('kitchen_shifts')
+            .select('shift_number')
+            .eq('branch_id', branchId)
+            .eq('status', 'open')
+            .limit(1);
+        if (openKitchenShifts && openKitchenShifts.length > 0) {
+            throw new AppError(
+                `KITCHEN_SHIFT_OPEN: Kitchen shift ${openKitchenShifts[0].shift_number} is still open — close it before changing the shift mode or cutover time`,
+                409
+            );
+        }
+    }
+
+    const configRow: Record<string, any> = {
+        branch_id: branchId,
+        effective_from_business_date: new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Nairobi' }),
+        shift_mode,
+        cutover_time: cutoverTime,
+        changed_by: req.user?.id
+    };
+    let { error } = await supabase
         .from('branch_shift_config')
-        .upsert({
-            branch_id: branchId,
-            effective_from_business_date: new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Nairobi' }),
-            shift_mode,
-            changed_by: req.user?.id
-        }, { onConflict: 'branch_id, effective_from_business_date' });
+        .upsert(configRow, { onConflict: 'branch_id, effective_from_business_date' });
+
+    if (error && /cutover_time/i.test(error.message || '')) {
+        // Migration 20261205_kitchen_shift_cutover_time not applied yet: save the mode only.
+        if (cutoverTime !== DEFAULT_CUTOVER_TIME) {
+            throw new AppError('The cutover time cannot be saved until migration 20261205_kitchen_shift_cutover_time is applied', 503);
+        }
+        delete configRow.cutover_time;
+        ({ error } = await supabase
+            .from('branch_shift_config')
+            .upsert(configRow, { onConflict: 'branch_id, effective_from_business_date' }));
+    }
 
     if (error) throw new AppError(error.message, 500);
 
-    res.json({ success: true, message: 'Shift mode configured successfully' });
+    res.json({
+        success: true,
+        message: 'Shift mode configured successfully',
+        data: { shift_mode, cutover_time: cutoverTime, automatic_shifts: shift_mode === 'TWO_SHIFT' }
+    });
 });
 
 export const getBreakfastPax = asyncWrap(async (req: Request, res: Response) => {
@@ -4622,7 +4663,7 @@ async function getKitchenShiftDailyControlSourceSnapshot(branchId: number) {
     };
 }
 
-async function persistKitchenShiftControlSnapshot(shiftId: string): Promise<{ payload: KitchenShiftControlSnapshotPayload; computedAt: string | null }> {
+export async function persistKitchenShiftControlSnapshot(shiftId: string): Promise<{ payload: KitchenShiftControlSnapshotPayload; computedAt: string | null }> {
     const report = await buildShiftDailyControlsData(shiftId);
     const sourceSnapshot = await getKitchenShiftDailyControlSourceSnapshot(Number(report.shift.branch_id));
     const timestamp = new Date().toISOString();

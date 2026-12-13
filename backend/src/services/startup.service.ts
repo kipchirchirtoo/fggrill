@@ -40,6 +40,16 @@ class StartupService {
       logger.error('Error starting scheduler service:', error);
     }
 
+    // Catch up on any kitchen Shift A/B handover missed while the server was down.
+    try {
+      const { runKitchenAutoShiftTickAll } = await import('./kitchen-auto-shift.service');
+      void runKitchenAutoShiftTickAll().catch((err) =>
+        logger.warn('Kitchen auto-shift startup catch-up failed (non-critical):', err)
+      );
+    } catch (error) {
+      logger.warn('Kitchen auto-shift startup catch-up skipped:', error);
+    }
+
     // Start keep-alive ping to prevent Render cold starts
     this.startKeepAlivePing();
     

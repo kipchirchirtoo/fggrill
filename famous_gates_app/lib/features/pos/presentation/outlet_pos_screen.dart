@@ -2887,7 +2887,22 @@ class _OutletPOSScreenState extends ConsumerState<OutletPOSScreen> {
     });
   }
 
+  // Set synchronously, so two taps (or a touchscreen double-touch) in the same
+  // instant can never both submit the same order. Seen at Litein: identical
+  // orders created 0.06-0.3 s apart, each printing its own captain order and bill.
+  bool _orderSubmitInFlight = false;
+
   Future<void> _createOrder() async {
+    if (_shift == null || _cart.isEmpty || _busy || _orderSubmitInFlight) return;
+    _orderSubmitInFlight = true;
+    try {
+      await _createOrderUnlocked();
+    } finally {
+      _orderSubmitInFlight = false;
+    }
+  }
+
+  Future<void> _createOrderUnlocked() async {
     if (_shift == null || _cart.isEmpty) return;
     await _run(() async {
       final repo = ref.read(outletPosRepositoryProvider);

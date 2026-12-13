@@ -5,6 +5,7 @@ import { InventoryStocktakePostingService } from '../../modules/inventory';
 import { logger } from '../../utils/logger';
 import { isGlobalRole } from '../../utils/branchIsolation';
 import { getActiveShiftMode } from '../../services/shiftConfigService';
+import { nudgeKitchenAutoShift } from '../../services/kitchen-auto-shift.service';
 
 // Kitchen Stocktake — replicates the physical paper logbook used at the
 // kitchen serving counter: OPEN / ADD / CLOSING / VAR per item, two shifts
@@ -2207,6 +2208,10 @@ export const saveKitchenStocktake = async (req: Request, res: Response, next: Ne
         }
       }
     }
+
+    // Two-shift branches: a submitted opening stocktake lets kitchen Shift A open by itself
+    // (once the restaurant/reception cashier shift is open).
+    if (submit) nudgeKitchenAutoShift(branchId);
 
     res.status(200).json({
       success: true,

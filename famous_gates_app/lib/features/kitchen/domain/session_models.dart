@@ -233,9 +233,13 @@ class KitchenShiftConfig {
   final String? openingStocktakeStatus;
   final String? openingStocktakeMessage;
 
+  /// Shift A -> Shift B handover time (HH:MM, Nairobi) for two-shift branches.
+  final String cutoverTime;
+
   KitchenShiftConfig({
     required this.enabled,
     this.shiftMode,
+    this.cutoverTime = '15:30',
     this.reason,
     this.openingStocktakeRequired = false,
     this.openingStocktakeReady = false,
@@ -261,6 +265,9 @@ class KitchenShiftConfig {
     return KitchenShiftConfig(
       enabled: _readBool(json['enabled']),
       shiftMode: json['shift_mode'] as String?,
+      cutoverTime: (json['cutover_time'] as String?)?.trim().isNotEmpty == true
+          ? (json['cutover_time'] as String).trim()
+          : '15:30',
       reason: json['reason'] as String?,
       openingStocktakeRequired: _readBool(json['opening_stocktake_required']),
       openingStocktakeReady: _readBool(json['opening_stocktake_ready']),

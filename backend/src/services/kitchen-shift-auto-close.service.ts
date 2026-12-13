@@ -11,6 +11,10 @@ export interface AutoCloseKitchenOptions {
     cashierShiftId?: string | null;
     userId?: string | null;
     closingNotes?: string;
+    /** Close only these kitchen shifts (used by the automatic Shift A -> B rollover). */
+    onlyShiftIds?: string[];
+    /** Close only kitchen shifts linked to this cashier shift (two-shift branches). */
+    onlyCashierShiftId?: string | null;
 }
 
 /**
@@ -28,11 +32,31 @@ export async function autoCloseOpenKitchenShiftsForBranch(
     }
 
     try {
+        // Two-shift branches: a cashier shift closing only ends the kitchen shifts
+        // anchored to it (a bar cashier closing early must not end the kitchen day).
+        // Single-shift branches keep the original close-everything behaviour.
+        if (options.cashierShiftId && !options.onlyShiftIds?.length && !options.onlyCashierShiftId) {
+            try {
+                const { getActiveShiftMode } = await import('./shiftConfigService');
+                if ((await getActiveShiftMode(branchIdNum)) === 'TWO_SHIFT') {
+                    options = { ...options, onlyCashierShiftId: options.cashierShiftId };
+                }
+            } catch (modeErr) {
+                logger.warn('[autoCloseKitchenShifts] could not read shift mode; closing all open shifts', modeErr as any);
+            }
+        }
+
         let query = supabase
             .from('kitchen_shifts')
             .select('*')
             .eq('branch_id', branchIdNum)
             .eq('status', 'open');
+        if (options.onlyShiftIds && options.onlyShiftIds.length > 0) {
+            query = query.in('id', options.onlyShiftIds);
+        }
+        if (options.onlyCashierShiftId) {
+            query = query.eq('cashier_shift_id', options.onlyCashierShiftId);
+        }
 
         const { data: openShifts, error: fetchErr } = await query;
         if (fetchErr) {
@@ -153,6 +177,15 @@ export async function autoCloseOpenKitchenShiftsForBranch(
                 await syncToStockCounts(shift, items || [], now);
             } catch (stockCountErr) {
                 logger.error(`[autoCloseKitchenShifts] Error syncing to stock_counts for shift ${shiftId}:`, stockCountErr);
+            }
+
+            // 5. Persist the Daily Controls snapshot so the Branch Accountant sees this
+            // shift's controls (closeKitchenShift does the same on a manual close).
+            try {
+                const { persistKitchenShiftControlSnapshot } = await import('../controllers/kitchen-shift.controller');
+                await persistKitchenShiftControlSnapshot(String(shiftId));
+            } catch (snapErr) {
+                logger.error(`[autoCloseKitchenShifts] Daily Controls snapshot failed for shift ${shiftId}:`, snapErr);
             }
 
             logger.info(`[autoCloseKitchenShifts] Successfully auto-closed kitchen shift ${shift.shift_number} (${shiftId})`);

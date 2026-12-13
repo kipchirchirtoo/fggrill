@@ -8017,6 +8017,28 @@ export const getLogbooksForAudit = async (req: Request, res: Response, next: Nex
             }
         }
 
+        // Hydrate each logbook's cashier shift (open/close times). Logbooks are dated by
+        // the day the shift OPENED, so a shift left open for two days showed as a single
+        // old date and looked missing; the app prints "start → end" when it gets `shift`.
+        const shiftIds = [...new Set((logbooks || [])
+            .map((logbook: any) => String(logbook.cashier_shift_id || '').trim())
+            .filter(Boolean))];
+        const shiftById = new Map<string, any>();
+        for (let i = 0; i < shiftIds.length; i += 100) {
+            const { data: shiftRows } = await supabase
+                .from('cashier_shift_logs')
+                .select('id, shift_number, shift_start, shift_end, status')
+                .in('id', shiftIds.slice(i, i + 100));
+            for (const s of (shiftRows || []) as Array<Record<string, any>>) {
+                const startMs = s.shift_start ? Date.parse(s.shift_start) : NaN;
+                const endMs = s.shift_end ? Date.parse(s.shift_end) : Date.now();
+                shiftById.set(String(s.id), {
+                    ...s,
+                    open_hours: Number.isFinite(startMs) ? Math.round(((endMs - startMs) / 3600000) * 10) / 10 : null
+                });
+            }
+        }
+
         const decoratedLogbooks = (logbooks || []).map((logbook: any) => {
             // cashier_logbooks has no variance/expected-closing columns — the
             // true figures are written into sales_breakdown at shift close.
@@ -8048,9 +8070,21 @@ export const getLogbooksForAudit = async (req: Request, res: Response, next: Nex
                 payment_breakdown: syntheticPaymentBreakdown,
                 lines: linesByLogbookId.get(String(logbook.id || '')) || [],
                 cashier: usersById.get(String(logbook.cashier_id || '')) || null,
-                branch: branchById.get(String(logbook.branch_id || '')) || null
+                branch: branchById.get(String(logbook.branch_id || '')) || null,
+                shift: shiftById.get(String(logbook.cashier_shift_id || '')) || null,
+                // True when the shift ran more than a day: its sales span several dates.
+                long_running: (shiftById.get(String(logbook.cashier_shift_id || ''))?.open_hours ?? 0) > 24
             };
         });
+
+        // Newest first by when the shift actually ended (falling back to submission, then the
+        // logbook date) so a shift closed today is at the top, not buried under its open date.
+        const sortKey = (row: any): number => {
+            const raw = row.shift?.shift_end || row.submitted_at || row.log_date;
+            const ms = raw ? Date.parse(raw) : NaN;
+            return Number.isFinite(ms) ? ms : 0;
+        };
+        decoratedLogbooks.sort((a: any, b: any) => sortKey(b) - sortKey(a));
 
         res.json({
             success: true,

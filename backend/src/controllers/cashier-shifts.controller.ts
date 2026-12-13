@@ -9,6 +9,7 @@ import { loadCashierVoidAudit, compileShiftVoidAudit } from '../services/cashier
 import { calculateCashierShiftLedgerTotals, type LedgerTotals } from '../services/cashier-ledger.service';
 import { buildShiftReconciliationExtras } from '../services/shift-reconciliation.service';
 import { autoCloseOpenKitchenShiftsForBranch } from '../services/kitchen-shift-auto-close.service';
+import { nudgeKitchenAutoShift } from '../services/kitchen-auto-shift.service';
 import { allocateStaffCreditPayment } from './credit-bills.controller';
 import {
     loadAssignedPosOutlets,
@@ -1777,6 +1778,9 @@ export const startShift = async (
                 });
             }
 
+            // Two-shift branches: open kitchen Shift A (or B after the cutover) automatically.
+            nudgeKitchenAutoShift(targetBranchId);
+
             // Automated food-control pipeline for the just-finalized previous
             // day — same lifecycle moment as the snapshot above, fire-and-forget
             // so it never slows down opening the new shift.
@@ -1927,6 +1931,9 @@ export const approveShiftOpening = async (
                 error: posShiftError?.message
             });
         }
+
+        // Two-shift branches: open kitchen Shift A (or B after the cutover) automatically.
+        nudgeKitchenAutoShift(shift.branch_id);
 
         if (data?.cashier_id) {
             void notificationService.notifyUser(

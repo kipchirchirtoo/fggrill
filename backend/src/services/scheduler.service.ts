@@ -34,6 +34,9 @@ class SchedulerService {
     // Every 15 minute tasks
     this.schedule15Minutes();
 
+    // Every minute: automatic kitchen Shift A -> Shift B handover
+    this.scheduleKitchenAutoShifts();
+
     logger.info('All scheduled jobs started');
 
     return Object.fromEntries(this.jobs);
@@ -183,6 +186,17 @@ class SchedulerService {
       }
     });
     this.jobs.set('pending-bills-migration', pendingBillsMigration);
+
+    // Warn about cashier shifts left open for more than a day (once a day per shift).
+    const longOpenShiftCheck = cron.schedule('20 * * * *', async () => {
+      try {
+        const { runLongOpenCashierShiftCheck } = await import('./long-open-cashier-shift-alerts.service');
+        await runLongOpenCashierShiftCheck();
+      } catch (error) {
+        logger.error('Error in long-open cashier shift check:', error);
+      }
+    });
+    this.jobs.set('long-open-cashier-shifts', longOpenShiftCheck);
   }
 
   /**
@@ -190,6 +204,30 @@ class SchedulerService {
    */
   private schedule5Minutes() {
     // Currently no tasks needed every 5 minutes
+  }
+
+  /**
+   * Automatic kitchen shifts for branches on TWO_SHIFT: opens Shift A when the
+   * restaurant/reception cashier shift is open and the kitchen stocktake is submitted,
+   * and rolls A over to B at the branch's cutover time (default 15:30 EAT). The tick is
+   * idempotent, so a missed minute (restart, slow instance) is simply caught up on the
+   * next run.
+   */
+  private scheduleKitchenAutoShifts() {
+    const job = cron.schedule('* * * * *', async () => {
+      try {
+        const { runKitchenAutoShiftTickAll } = await import('./kitchen-auto-shift.service');
+        const results = await runKitchenAutoShiftTickAll();
+        for (const r of results) {
+          if (r.action && r.action !== 'none') {
+            logger.info(`[Scheduler] kitchen auto-shift branch ${r.branchId}: ${r.action}`, r.detail || {});
+          }
+        }
+      } catch (error) {
+        logger.error('[Scheduler] kitchen auto-shift tick failed:', error);
+      }
+    }, { timezone: 'Africa/Nairobi' });
+    this.jobs.set('kitchen-auto-shifts', job);
   }
 
   /**
