@@ -3400,6 +3400,46 @@ class _IssueStockDialogState extends State<_IssueStockDialog> {
   }
 
   Future<void> _confirm() async {
+    // Any line that is not sent in full will be back-ordered / partly issued. Show the list and
+    // ask first, so a cleared or zero quantity can never silently drop an approved item.
+    final shortLines = <String>[];
+    for (var i = 0; i < widget.items.length; i++) {
+      final approved = _approvedQty(i);
+      final issue = _deferred[i] ? 0.0 : _issueQty(i);
+      if (approved > 0 && issue < approved) {
+        shortLines.add(
+            '${_lineItemName(widget.items[i])}: sending ${issue.toStringAsFixed(0)} of ${approved.toStringAsFixed(0)}');
+      }
+    }
+    if (shortLines.isNotEmpty) {
+      final proceed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('${shortLines.length} line(s) will NOT be sent in full'),
+          content: SizedBox(
+            width: 420,
+            height: 260,
+            child: ListView(
+              children: [
+                const Text(
+                    'These approved items will be back-ordered and the branch will be told. Continue?'),
+                const SizedBox(height: 8),
+                for (final line in shortLines) Text('• $line'),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Go back and fix')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Confirm short issue')),
+          ],
+        ),
+      );
+      if (proceed != true) return;
+    }
     setState(() => _loading = true);
     try {
       final payloads = <Map<String, dynamic>>[];
@@ -3407,10 +3447,14 @@ class _IssueStockDialogState extends State<_IssueStockDialog> {
         final item = widget.items[i];
         final itemId = _id(item);
         if (itemId.isEmpty) continue;
+        final qty = _deferred[i] ? 0.0 : _issueQty(i);
+        final approved = _approvedQty(i);
         payloads.add({
           'item_id': itemId,
-          'issued_qty': _issueQty(i),
-          'issue_status': _deferred[i] ? 'backordered' : 'issued',
+          'issued_qty': qty,
+          'issue_status': (_deferred[i] || qty <= 0)
+              ? 'backordered'
+              : (approved > 0 && qty < approved ? 'partially_issued' : 'issued'),
         });
       }
       await widget.onConfirm(payloads);

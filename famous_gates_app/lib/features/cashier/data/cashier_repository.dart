@@ -137,11 +137,12 @@ class CashierRepository {
   Future<void> markBarCaptainOrderPrinted({
     required String shiftId,
     required String orderId,
+    String? station,
   }) async {
     try {
       await _patchMap(
           '/pos/shifts/${Uri.encodeComponent(shiftId)}/orders/${Uri.encodeComponent(orderId)}/captain-printed',
-          {});
+          {if (station != null && station.isNotEmpty) 'station': station});
     } catch (_) {
       // Best-effort — a failed report just means the next poll may
       // reprint; it should never block or surface an error to the cashier.

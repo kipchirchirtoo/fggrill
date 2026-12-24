@@ -109,6 +109,7 @@ try {
 
 import express from 'express';
 import compression from 'compression';
+import { shortResponseCache } from './middleware/shortResponseCache';
 import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
@@ -259,6 +260,8 @@ initializeApp().then(({ app, httpServer }) => {
   // ─────────────────────────────────────────────────────────────────────────────
 
   // API routes
+  // Short-lived per-session cache + request sharing for the hot polling endpoints.
+  app.use('/api', shortResponseCache);
   app.use('/api', routes);
 
   // Error handling with CORS headers (ensures CORS works even on errors)

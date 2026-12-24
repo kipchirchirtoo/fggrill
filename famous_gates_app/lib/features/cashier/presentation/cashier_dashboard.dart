@@ -10,6 +10,7 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import '../../../core/powersync/powersync_service.dart';
 import '../../../core/realtime/realtime_service.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../pos_terminal/data/pos_terminal_service.dart';
 import '../../../core/storage/secure_storage_provider.dart';
 import '../../../core/utils/api_error_message.dart';
 import '../../../core/utils/readable_record.dart';
@@ -941,6 +942,24 @@ class _StationTabState extends ConsumerState<_StationTab> {
   // other cashier stations never auto-print bar tickets.
   Timer? _captainOrderTimer;
   final Set<String> _printedCaptainOrderIds = {};
+  final Map<String, int> _captainPrintAttempts = {};
+  static const int _maxCaptainPrintAttempts = 3;
+
+  /// Identifies which station printed a captain order: the registered POS
+  /// terminal name when there is one, plus the signed-in cashier.
+  String _captainStationLabel() {
+    final user = ref.read(authNotifierProvider).valueOrNull;
+    final terminal = ref.read(posTerminalIdentityProvider).valueOrNull;
+    final who = (user?.name ?? '').trim();
+    final role = (user?.role ?? user?.primaryRole ?? '').trim();
+    final parts = <String>[
+      if (terminal != null && terminal.terminalName.trim().isNotEmpty)
+        terminal.terminalName.trim(),
+      if (who.isNotEmpty) who,
+      if (role.isNotEmpty) '($role)',
+    ];
+    return parts.isEmpty ? 'unknown station' : parts.join(' ');
+  }
 
   Future<void> _initBarCaptainOrderFeed() async {
     final storage = ref.read(secureStorageProvider);
@@ -1028,26 +1047,36 @@ class _StationTabState extends ConsumerState<_StationTab> {
           continue;
         }
 
-        // Mark as printed immediately to avoid duplicate printing. This is
-        // deliberately NOT rolled back on a print failure below — a stuck
-        // printer must not turn into this same order being retried on every
-        // 5s poll (and again on every login) forever. Staff have a manual
-        // reprint button for genuine misses.
+        // Guard against double-printing while this print is in flight. The
+        // order is only marked printed on the SERVER after the print really
+        // succeeds, so a printer fault never leaves an order "printed" with
+        // no paper. On failure the guard is released after a cooldown so the
+        // next poll retries (max _maxCaptainPrintAttempts, so a dead printer
+        // does not spam forever; staff still have the manual reprint button).
         _printedCaptainOrderIds.add(printKey);
         final shiftId = order.shiftId;
-        if (shiftId != null && shiftId.isNotEmpty) {
-          ref.read(cashierRepositoryProvider).markBarCaptainOrderPrinted(
-                shiftId: shiftId,
-                orderId: order.id.replaceFirst('pos:', ''),
-              );
-        }
+        final attempts = (_captainPrintAttempts[printKey] ?? 0) + 1;
+        _captainPrintAttempts[printKey] = attempts;
 
         _printBarCaptainOrder(order).then((_) {
           debugPrint(
               '✅ Bar captain order ${order.orderNumber} printed at cashier station');
+          _captainPrintAttempts.remove(printKey);
+          if (shiftId != null && shiftId.isNotEmpty) {
+            ref.read(cashierRepositoryProvider).markBarCaptainOrderPrinted(
+                  shiftId: shiftId,
+                  orderId: order.id.replaceFirst('pos:', ''),
+                  station: _captainStationLabel(),
+                );
+          }
         }).catchError((error) {
           debugPrint(
-              '⚠️ Failed to print bar captain order ${order.orderNumber} at cashier station: $error');
+              '⚠️ Failed to print bar captain order ${order.orderNumber} at cashier station (attempt $attempts): $error');
+          if (attempts < _maxCaptainPrintAttempts) {
+            Future.delayed(const Duration(seconds: 20), () {
+              _printedCaptainOrderIds.remove(printKey);
+            });
+          }
         });
       }
     } catch (error) {

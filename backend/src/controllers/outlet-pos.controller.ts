@@ -3253,10 +3253,20 @@ export const markCaptainOrderPrinted = async (req: Request, res: Response, next:
     await ensureShiftAccess(req, shiftId);
     const order = await loadShiftOrder(shiftId, orderId);
     ensureOrderOwnerAccess(req, order);
-    const { error } = await supabase
+    const station = String((req.body as any)?.station || '').trim().slice(0, 120) || null;
+    const printedAt = new Date().toISOString();
+    // captain_printed_by_station records which cashier station/terminal actually
+    // printed the ticket. Falls back to the plain flag if the column is missing.
+    let { error } = await supabase
       .from('pos_shift_orders')
-      .update({ captain_printed_at: new Date().toISOString() })
+      .update({ captain_printed_at: printedAt, captain_printed_by_station: station })
       .eq('id', orderId);
+    if (error && /captain_printed_by_station/i.test(String(error.message || ''))) {
+      ({ error } = await supabase
+        .from('pos_shift_orders')
+        .update({ captain_printed_at: printedAt })
+        .eq('id', orderId));
+    }
     if (error) throw error;
     res.json({ success: true });
   } catch (error) {

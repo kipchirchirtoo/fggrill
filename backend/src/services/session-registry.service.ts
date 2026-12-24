@@ -12,6 +12,24 @@ type SessionRegistration = {
 
 let sessionTableAvailable: boolean | null = null;
 
+// Every authenticated request used to run a SELECT on active_sessions AND an UPDATE of
+// last_activity. With ~6 requests a second that is ~270,000 reads and 270,000 writes per 12 hours,
+// all through the shared connection pool. A valid session is now trusted for a few seconds, and the
+// last_activity stamp is written at most once a minute per session. A session revoked from this
+// server (logout, re-login) is dropped from the cache immediately; one revoked any other way is
+// cut off within SESSION_VALID_CACHE_MS.
+const SESSION_VALID_CACHE_MS = 10_000;
+const SESSION_TOUCH_INTERVAL_MS = 60_000;
+const validSessionCache = new Map<string, number>();
+const lastTouchAt = new Map<string, number>();
+const sessionCacheKey = (sessionId: string, userId: string) => `${sessionId}|${userId}`;
+const trimMap = (map: Map<string, number>) => {
+  if (map.size < 5000) return;
+  const now = Date.now();
+  for (const [k, v] of map) if (v < now - SESSION_TOUCH_INTERVAL_MS) map.delete(k);
+  if (map.size >= 5000) map.clear();
+};
+
 const isMissingRelationError = (error: unknown): boolean => {
   const code = (error as any)?.code;
   return code === '42P01';
@@ -78,6 +96,11 @@ export async function registerManagedSession(input: SessionRegistration): Promis
 export async function revokeManagedSession(sessionId: string | null | undefined): Promise<void> {
   if (!sessionId || !(await ensureSessionTable())) return;
 
+  for (const key of Array.from(validSessionCache.keys())) {
+    if (key.startsWith(`${sessionId}|`)) validSessionCache.delete(key);
+  }
+  lastTouchAt.delete(sessionId);
+
   await db.query(
     `
       UPDATE active_sessions
@@ -90,6 +113,10 @@ export async function revokeManagedSession(sessionId: string | null | undefined)
 
 export async function isManagedSessionActive(sessionId: string, userId: string): Promise<boolean | null> {
   if (!(await ensureSessionTable())) return null;
+
+  const cacheKey = sessionCacheKey(sessionId, userId);
+  const cachedUntil = validSessionCache.get(cacheKey);
+  if (cachedUntil && cachedUntil > Date.now()) return true;
 
   const result = await db.query(
     `
@@ -106,11 +133,19 @@ export async function isManagedSessionActive(sessionId: string, userId: string):
   if (!row) return false;
   if (row.is_active !== true) return false;
   if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) return false;
+  trimMap(validSessionCache);
+  validSessionCache.set(cacheKey, Date.now() + SESSION_VALID_CACHE_MS);
   return true;
 }
 
 export async function touchManagedSession(sessionId: string | null | undefined): Promise<void> {
   if (!sessionId || !(await ensureSessionTable())) return;
+
+  const now = Date.now();
+  const previous = lastTouchAt.get(sessionId) || 0;
+  if (now - previous < SESSION_TOUCH_INTERVAL_MS) return;
+  trimMap(lastTouchAt);
+  lastTouchAt.set(sessionId, now);
 
   await db.query(
     `

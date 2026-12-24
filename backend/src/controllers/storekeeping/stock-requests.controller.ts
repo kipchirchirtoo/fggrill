@@ -976,13 +976,29 @@ export const setItemIssueQty = async (
             throw new AppError('Stock request item not found', 404);
         }
 
+        // A line can never be "issued" with nothing issued: that is how 27 of 38 approved lines
+        // (Bomet SR-202612-00314) silently dropped off a dispatch note. Quantity 0 is a back-order,
+        // and anything below the approved quantity is a partial issue.
+        const approvedQty = Number(
+            existingItem.approved_quantity ?? existingItem.quantity_approved ?? existingItem.requested_quantity ?? existingItem.quantity ?? 0
+        );
+        let effectiveStatus: string = issue_status;
+        let effectiveNotes: string | null = issue_notes || null;
+        if (issuedQty <= 0 && effectiveStatus !== 'backordered') {
+            effectiveStatus = 'backordered';
+            effectiveNotes = effectiveNotes || 'Not issued: quantity 0';
+        } else if (issuedQty > 0 && approvedQty > 0 && issuedQty < approvedQty && effectiveStatus === 'issued') {
+            effectiveStatus = 'partially_issued';
+            effectiveNotes = effectiveNotes || `Short issue: ${issuedQty} of ${approvedQty}`;
+        }
+
         // Update the item
         const { data: updatedItem, error: updateError } = await supabase
             .from('stock_request_items')
             .update({
                 issued_qty: issuedQty,
-                issue_status,
-                issue_notes: issue_notes || null,
+                issue_status: effectiveStatus,
+                issue_notes: effectiveNotes,
                 updated_at: new Date().toISOString()
             })
             .eq('id', itemId)
@@ -1080,6 +1096,37 @@ export const confirmDispatch = async (
             .eq('request_id', id)
             .is('issue_status', null);
 
+        // Shortfall check: every approved line must be sent in full or visibly short. A line saved
+        // as "issued" with less than the approved quantity (or 0) used to vanish from the dispatch
+        // silently. Flag it as back-ordered / partially issued so it stays open and the branch is told.
+        const shortfallLines: Array<{ name: string; sku: string; approved: number; issued: number; unit: string }> = [];
+        for (const item of items as any[]) {
+            const approved = Number(
+                item.approved_quantity ?? item.quantity_approved ?? item.requested_quantity ?? item.quantity ?? 0
+            );
+            const issued = Number(item.issued_qty || 0);
+            if (approved > 0 && issued < approved) {
+                shortfallLines.push({
+                    name: String(item.item_name || item.item_sku || ''),
+                    sku: String(item.item_sku || ''),
+                    approved,
+                    issued,
+                    unit: String(item.unit || '')
+                });
+                const flagged = issued <= 0 ? 'backordered' : 'partially_issued';
+                if (item.issue_status !== flagged) {
+                    await supabase
+                        .from('stock_request_items')
+                        .update({
+                            issue_status: flagged,
+                            issue_notes: item.issue_notes || (issued <= 0 ? 'Not issued at dispatch' : `Short issue: ${issued} of ${approved}`),
+                            updated_at: now
+                        })
+                        .eq('id', item.id);
+                }
+            }
+        }
+
         // Update stock_request to dispatched
         const { data: updatedRequest, error: updateError } = await supabase
             .from('stock_requests')
@@ -1174,21 +1221,26 @@ export const confirmDispatch = async (
 
         // Build summary
         const issuedSummaryItems = items.filter((i: any) => Number(i.issued_qty || 0) > 0);
-        const backorderedItems = items.filter((i: any) => i.issue_status === 'backordered' || (!i.issue_status && Number(i.issued_qty || 0) === 0));
+        const backorderedItems = items.filter((i: any) => i.issue_status === 'backordered' || Number(i.issued_qty || 0) === 0);
         const totalIssuedQty = issuedSummaryItems.reduce((sum: number, i: any) => sum + Number(i.issued_qty || 0), 0);
 
         // Notify branch storekeeper
         notificationService.notifyRole(
             'branch_storekeeper',
             'Stock Dispatched — En Route',
-            `Stock request ${request.request_number} has been confirmed and dispatched (${dispatch_number}). Please prepare to receive.`,
+            shortfallLines.length > 0
+                ? `Stock request ${request.request_number} has been dispatched (${dispatch_number}) but ${shortfallLines.length} approved line(s) were NOT sent in full: ` +
+                  shortfallLines.slice(0, 8).map((l) => `${l.name} (${l.issued}/${l.approved})`).join(', ') +
+                  (shortfallLines.length > 8 ? ` and ${shortfallLines.length - 8} more` : '') +
+                  '. They are back-ordered. Please check the delivery against the dispatch note.'
+                : `Stock request ${request.request_number} has been confirmed and dispatched (${dispatch_number}). Please prepare to receive.`,
             {
-                type: 'success',
+                type: shortfallLines.length > 0 ? 'warning' : 'success',
                 category: 'dispatch',
                 priority: 'high',
                 actionUrl: `/dashboard/branch-store/requests`,
                 branchId: destBranchId ?? null,
-                metadata: { request_id: id, dispatch_id: dispatchNote?.id }
+                metadata: { request_id: id, dispatch_id: dispatchNote?.id, shortfall_lines: shortfallLines.length }
             }
         ).catch(e => logger.error('Failed to notify branch_storekeeper of confirmed dispatch', e));
 
