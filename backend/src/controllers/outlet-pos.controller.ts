@@ -2292,24 +2292,25 @@ export const getBarCaptainOrders = async (req: Request, res: Response, next: Nex
     let barOrders: any[] = [];
     if (barShiftIds.length) {
       logger.info(`getBarCaptainOrders - Querying orders for ${barShiftIds.length} shifts`);
-      const { data: posOrders, error: posOrdersError } = await supabase
+      // Two queries merged: the newest 500 in the window, PLUS every order that has never been
+      // marked printed (up to 500, newest first). A busy bar can pass 500 orders in the window,
+      // and an unprinted order must never be cut off by the cap.
+      const baseOrdersQuery = () => supabase
         .from('pos_shift_orders')
         .select('*')
         .in('shift_id', barShiftIds)
         .or('status.eq.open,status.eq.voided,payment_status.eq.voided,void_request_status.in.(pending,approved),kitchen_status.in.(void_requested,cancelled,voided,pending,preparing,ready,recalled)')
-        // NEWEST first, then reversed below. Bar orders keep kitchen_status 'pending' even after
-        // they are paid, so every order in the 36h lookback matches this filter. Oldest-first with
-        // a 500 cap cut off the NEWEST orders once a busy bar passed 500 in the window (Litein:
-        // 526), so new captain orders never reached the printer. Newest-first keeps the cap safe.
-        .order('created_at', { ascending: false })
-        .limit(500);
-
+      const [newestRes, unprintedRes] = await Promise.all([
+        baseOrdersQuery().order('created_at', { ascending: false }).limit(500),
+        baseOrdersQuery().is('captain_printed_at', null).order('created_at', { ascending: false }).limit(500),
+      ]);
+      const posOrdersError = newestRes.error || unprintedRes.error;
       if (posOrdersError) throw posOrdersError;
-
-      logger.info(`getBarCaptainOrders - Found ${posOrders?.length || 0} orders before filtering`);
-
-      // Clients (and the print queue) expect oldest -> newest.
-      (posOrders || []).reverse();
+      const mergedById = new Map<string, any>();
+      for (const row of [...(newestRes.data || []), ...(unprintedRes.data || [])]) mergedById.set(String(row.id), row);
+      const posOrders = Array.from(mergedById.values())
+        .sort((x: any, y: any) => new Date(x.created_at).getTime() - new Date(y.created_at).getTime());
+      logger.info('getBarCaptainOrders - Found ' + posOrders.length + ' orders before filtering');
 
       barOrders = (posOrders || []).map((order: any) => {
         const shift = shiftsById.get(order.shift_id) || {};
