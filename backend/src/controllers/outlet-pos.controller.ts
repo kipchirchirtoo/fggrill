@@ -2207,6 +2207,7 @@ const captainOrderItemKey = (item: any, index: number): string => {
 
 const captainOrderActiveStatuses = new Set(['pending', 'preparing', 'ready', 'recalled', 'void_requested', 'cancelled', 'voided']);
 const CAPTAIN_ORDER_FEED_LOOKBACK_HOURS = 36;
+const CAPTAIN_FEED_MAX_ORDERS = 5000;
 
 // True once captain_printed_at covers the order's current state: for a
 // recalled order that means printed at/after the latest recall, not just
@@ -2244,7 +2245,7 @@ export const getBarCaptainOrders = async (req: Request, res: Response, next: Nex
       .select('id, branch_id, outlet_id, status, opened_at, outlet:pos_outlets(name, outlet_type)')
       .or(`status.eq.open,opened_at.gte.${lookbackSince}`)
       .order('opened_at', { ascending: false })
-      .limit(250);
+      .limit(1000);
 
     if (branchId) shiftQuery = shiftQuery.eq('branch_id', branchId);
 
@@ -2300,9 +2301,21 @@ export const getBarCaptainOrders = async (req: Request, res: Response, next: Nex
         .select('*')
         .in('shift_id', barShiftIds)
         .or('status.eq.open,status.eq.voided,payment_status.eq.voided,void_request_status.in.(pending,approved),kitchen_status.in.(void_requested,cancelled,voided,pending,preparing,ready,recalled)')
+      // Supabase caps a single response at 1000 rows, so page through with range() up to
+      // CAPTAIN_FEED_MAX_ORDERS per query instead of one limit() call.
+      const fetchPaged = async (build: () => any) => {
+        const rows: any[] = [];
+        for (let from = 0; from < CAPTAIN_FEED_MAX_ORDERS; from += 1000) {
+          const { data, error } = await build().range(from, from + 999);
+          if (error) return { data: rows, error };
+          rows.push(...(data || []));
+          if (!data || data.length < 1000) break;
+        }
+        return { data: rows, error: null as any };
+      };
       const [newestRes, unprintedRes] = await Promise.all([
-        baseOrdersQuery().order('created_at', { ascending: false }).limit(500),
-        baseOrdersQuery().is('captain_printed_at', null).order('created_at', { ascending: false }).limit(500),
+        fetchPaged(() => baseOrdersQuery().order('created_at', { ascending: false })),
+        fetchPaged(() => baseOrdersQuery().is('captain_printed_at', null).order('created_at', { ascending: false })),
       ]);
       const posOrdersError = newestRes.error || unprintedRes.error;
       if (posOrdersError) throw posOrdersError;
