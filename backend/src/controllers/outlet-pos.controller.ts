@@ -3392,7 +3392,13 @@ export const updateShiftOrder = async (req: Request, res: Response, next: NextFu
     const kitchenFinished = ['served', 'completed', 'ready'].includes(priorKitchenStatus);
     const carriedItems = kitchenFinished
       ? existingItems.map((item: Record<string, any>) => ({ ...item, kitchen_cleared: true }))
-      : existingItems;
+      : existingItems.map((item: Record<string, any>) => {
+          // Not finished yet: remember the original ticket's status so the KDS can show the
+          // recall as a separate NEW ticket next to it instead of merging the two.
+          if (item.is_recalled_item === true || item.kitchen_prior_status) return item;
+          if (!['pending', 'confirmed', 'preparing'].includes(priorKitchenStatus)) return item;
+          return { ...item, kitchen_prior_status: priorKitchenStatus === 'preparing' ? 'preparing' : 'pending' };
+        });
     const nextItems = appendItems ? [...carriedItems, ...normalizedItems] : normalizedItems;
     await assertPosStockAvailable(Number(shift.branch_id), shift.outlet_id, appendItems ? normalizedItems : nextItems);
     const totalAmount = orderItemsTotal(nextItems);

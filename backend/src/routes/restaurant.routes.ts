@@ -341,8 +341,64 @@ const notifyDineInOrderReady = async (orderId: string): Promise<void> => {
   );
 };
 
+// A KDS ticket id is pos:<orderId> or, for a recall ticket, pos:<orderId>~<recallBatchId>.
+const splitKdsTicketId = (rawId: string): { orderId: string; batchId: string | null } => {
+  const [orderId, batchId] = rawId.replace(/^pos:/, '').split('~');
+  return { orderId, batchId: batchId || null };
+};
+
+const isSplitRecallOrder = (order: any): boolean =>
+  normalizeKitchenStatus(order?.kitchen_status) === 'recalled' &&
+  (Array.isArray(order?.items) ? order.items : []).some(
+    (it: any) => it?.is_recalled_item !== true && it?.kitchen_cleared !== true && it?.kitchen_prior_status
+  );
+
+// Status change on one ticket of an order that has an active recall ticket next to its
+// original ticket: only that ticket changes; the order closes when all tickets are served.
+const updateSplitRecallTicketStatus = async (order: any, batchId: string | null, status: string) => {
+  const nowIso = new Date().toISOString();
+  const items = (Array.isArray(order.items) ? order.items : []).map((it: any) => {
+    if (batchId) {
+      return it?.is_recalled_item === true && String(it?.recall_batch_id || '') === batchId
+        ? { ...it, kitchen_status: status }
+        : it;
+    }
+    return it?.is_recalled_item !== true && it?.kitchen_cleared !== true && it?.kitchen_prior_status
+      ? { ...it, kitchen_prior_status: status }
+      : it;
+  });
+  const baseDone = items
+    .filter((it: any) => it?.is_recalled_item !== true && it?.kitchen_cleared !== true && it?.kitchen_prior_status)
+    .every((it: any) => ['served', 'completed'].includes(normalizeKitchenStatus(it.kitchen_prior_status)));
+  const batchesDone = items
+    .filter((it: any) => it?.is_recalled_item === true)
+    .every((it: any) => ['served', 'completed', 'cancelled', 'voided'].includes(normalizeKitchenStatus(it.kitchen_status)));
+  const allDone = baseDone && batchesDone;
+  const patch: Record<string, any> = { items, updated_at: nowIso };
+  if (allDone) {
+    patch.kitchen_status = 'served';
+    patch.kitchen_served_at = nowIso;
+  }
+  const { data, error } = await supabase.from('pos_shift_orders').update(patch).eq('id', order.id).select().single();
+  if (error) throw error;
+  if (status === 'ready') {
+    notifyWaiterCaptainOrderReady(data).catch((notifyError) => {
+      console.warn('[KDS] Failed to notify waiter for ready recall ticket', notifyError);
+    });
+  }
+  return data;
+};
+
 const updatePosCaptainOrderKitchenStatus = async (rawOrderId: string, status: string) => {
-  const orderId = rawOrderId.replace(/^pos:/, '');
+  const { orderId, batchId } = splitKdsTicketId(rawOrderId);
+  const { data: current } = await supabase
+    .from('pos_shift_orders')
+    .select('id, shift_id, order_number, short_code, waiter_id, created_by, kitchen_status, items')
+    .eq('id', orderId)
+    .maybeSingle();
+  if (current && isSplitRecallOrder(current)) {
+    return updateSplitRecallTicketStatus(current, batchId, status);
+  }
   const patch: Record<string, any> = {
     kitchen_status: status,
     updated_at: new Date().toISOString()
@@ -673,7 +729,7 @@ router.get('/kitchen/orders',
             }
           }
 
-          posOrdersWithTime = (posOrders || []).filter((order: any) => isKitchenVisiblePosOrder(order, restaurantShiftSet.has(order.shift_id))).map((order: any) => {
+          posOrdersWithTime = (posOrders || []).filter((order: any) => isKitchenVisiblePosOrder(order, restaurantShiftSet.has(order.shift_id))).flatMap((order: any) => {
             const shift = shiftsById.get(order.shift_id) || {};
             const shiftOutlet = Array.isArray(shift.outlet) ? shift.outlet[0] : shift.outlet;
             const orderItems = Array.isArray(order.items) ? order.items : [];
@@ -692,7 +748,7 @@ router.get('/kitchen/orders',
               // ticket must show only the newly recalled items.
               .filter((entry: { item: any; index: number }) => entry.item?.kitchen_cleared !== true)
               .filter((entry: { item: any; index: number }) => isRestaurantShift || isFoodItem(entry.item));
-            return {
+            const buildTicket = (ticketEntries: Array<{ item: any; index: number }>, ticketOverrides: Record<string, any>) => ({
               id: `pos:${order.id}`,
               source: 'pos_shift_order',
               source_id: order.id,
@@ -720,11 +776,11 @@ router.get('/kitchen/orders',
               exchange_parent_order_id: order.exchange_parent_order_id || null,
               created_at: order.created_at,
               elapsed_minutes: Math.floor((Date.now() - new Date(order.created_at).getTime()) / 60000),
-              items_count: visibleItems.length,
+              items_count: ticketEntries.length,
               total: order.total_amount,
               total_amount: order.total_amount,
               captain_order_already_printed: isCaptainOrderAlreadyPrinted(order, orderItems),
-              items: visibleItems.map(({ item, index }: { item: any; index: number }) => {
+              items: ticketEntries.map(({ item, index }: { item: any; index: number }) => {
                 const itemStatus = normalizeKitchenStatus(item.kitchen_status || item.status || order.kitchen_status);
                 const itemVoidRow = itemVoidsForOrder[index];
                 const itemVoidMeta = itemVoidRow ? mapVoidStatus(itemVoidRow.status, ITEM_VOID_STATUS_META) : null;
@@ -748,8 +804,53 @@ router.get('/kitchen/orders',
                     }
                   : null
               };
-              })
-            };
+              }),
+              ...ticketOverrides
+            });
+
+            // A recall on an order the kitchen has NOT finished yet arrives as its own NEW ticket
+            // (only the recalled items) next to the original ticket, instead of being merged into it.
+            // Original ticket status is kept in kitchen_prior_status on its items; each recall batch
+            // keeps its own status on its items' kitchen_status.
+            const orderLevelStatus = normalizeKitchenStatus(order.kitchen_status || order.status);
+            const batchEntries = new Map<string, Array<{ item: any; index: number }>>();
+            const baseEntries: Array<{ item: any; index: number }> = [];
+            for (const entry of visibleItems) {
+              const batchId = entry.item?.is_recalled_item === true ? String(entry.item?.recall_batch_id || '') : '';
+              if (batchId) {
+                const list = batchEntries.get(batchId) || [];
+                list.push(entry);
+                batchEntries.set(batchId, list);
+              } else {
+                baseEntries.push(entry);
+              }
+            }
+            // Only orders recalled by the new code carry kitchen_prior_status on their original
+            // items; older recalled orders keep the previous single-ticket behaviour.
+            const splitMode = orderLevelStatus === 'recalled' &&
+              orderItems.some((it: any) => it?.is_recalled_item !== true && it?.kitchen_cleared !== true && it?.kitchen_prior_status);
+            if (!splitMode || !batchEntries.size) {
+              return [buildTicket(visibleItems, {})];
+            }
+            const tickets: any[] = [];
+            const baseStatus = normalizeKitchenStatus(baseEntries[0]?.item?.kitchen_prior_status || 'pending');
+            if (baseEntries.length && !['served', 'completed'].includes(baseStatus)) {
+              tickets.push(buildTicket(baseEntries, {
+                status: baseStatus,
+                captain_order_already_printed: true
+              }));
+            }
+            for (const [batchId, entries] of batchEntries) {
+              const batchStatus = normalizeKitchenStatus(entries[0].item?.kitchen_status || 'recalled');
+              if (['served', 'completed', 'cancelled', 'voided'].includes(batchStatus)) continue;
+              const recalledAtMs = new Date(entries[0].item?.recalled_at || order.created_at).getTime();
+              tickets.push(buildTicket(entries, {
+                id: `pos:${order.id}~${batchId}`,
+                status: batchStatus,
+                elapsed_minutes: Math.floor((Date.now() - recalledAtMs) / 60000)
+              }));
+            }
+            return tickets;
           });
         }
       } catch (posError: any) {
@@ -1053,7 +1154,7 @@ router.put('/kitchen/orders/:orderId/printed',
       const printedAt = new Date().toISOString();
 
       if (orderId.startsWith('pos:')) {
-        const realId = orderId.replace(/^pos:/, '');
+        const realId = splitKdsTicketId(orderId).orderId;
         const { error } = await supabase
           .from('pos_shift_orders')
           .update({ captain_printed_at: printedAt })
@@ -1082,7 +1183,7 @@ router.put('/kitchen/orders/:orderId/items/:itemId/ready',
       const { orderId, itemId } = req.params;
 
       if (orderId.startsWith('pos:')) {
-        const posOrderId = orderId.replace(/^pos:/, '');
+        const posOrderId = splitKdsTicketId(orderId).orderId;
         const { data: order, error: getError } = await supabase
           .from('pos_shift_orders')
           .select('id, shift_id, order_number, short_code, waiter_id, created_by, items')
