@@ -688,6 +688,9 @@ router.get('/kitchen/orders',
             const isRestaurantShift = restaurantShiftSet.has(order.shift_id);
             const visibleItems: Array<{ item: any; index: number }> = orderItems
               .map((item: any, index: number) => ({ item, index }))
+              // kitchen_cleared = already cooked/served before the latest recall; the recall
+              // ticket must show only the newly recalled items.
+              .filter((entry: { item: any; index: number }) => entry.item?.kitchen_cleared !== true)
               .filter((entry: { item: any; index: number }) => isRestaurantShift || isFoodItem(entry.item));
             return {
               id: `pos:${order.id}`,

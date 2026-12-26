@@ -3384,7 +3384,16 @@ export const updateShiftOrder = async (req: Request, res: Response, next: NextFu
       recall_note: 'RECALLED BILL',
       kitchen_status: 'recalled'
     }));
-    const nextItems = appendItems ? [...existingItems, ...normalizedItems] : normalizedItems;
+    // A recall must reach the kitchen as a NEW ticket carrying only the recalled items.
+    // If the kitchen had already finished the order (ready/served), flag the earlier
+    // items as kitchen_cleared so the KDS never shows them again on the recall ticket.
+    // Items the kitchen has NOT finished yet stay visible alongside the new ones.
+    const priorKitchenStatus = String(order.kitchen_status || '').toLowerCase();
+    const kitchenFinished = ['served', 'completed', 'ready'].includes(priorKitchenStatus);
+    const carriedItems = kitchenFinished
+      ? existingItems.map((item: Record<string, any>) => ({ ...item, kitchen_cleared: true }))
+      : existingItems;
+    const nextItems = appendItems ? [...carriedItems, ...normalizedItems] : normalizedItems;
     await assertPosStockAvailable(Number(shift.branch_id), shift.outlet_id, appendItems ? normalizedItems : nextItems);
     const totalAmount = orderItemsTotal(nextItems);
     const amountPaid = numberValue(order.amount_paid);
