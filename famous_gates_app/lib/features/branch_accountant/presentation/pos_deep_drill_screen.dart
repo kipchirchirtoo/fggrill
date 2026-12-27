@@ -1,8 +1,16 @@
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
 import 'package:phosphor_flutter/phosphor_flutter.dart';
 
+import '../../../core/services/silent_printer.dart';
 import '../../../core/theme/app_theme.dart';
 import '../data/repository.dart';
 
@@ -364,6 +372,106 @@ class _PosDeepDrillScreenState extends ConsumerState<PosDeepDrillScreen> {
     );
   }
 
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  static const _receiptFormat = PdfPageFormat(
+      80 * PdfPageFormat.mm, double.infinity,
+      marginLeft: 4 * PdfPageFormat.mm,
+      marginRight: 4 * PdfPageFormat.mm,
+      marginTop: 4 * PdfPageFormat.mm,
+      marginBottom: 4 * PdfPageFormat.mm);
+
+  /// 80mm receipt copy of one audited order (items, totals, payments).
+  Future<List<int>> _buildReceiptPdf(Map<String, dynamic> order) async {
+    final items = ((order['items'] as List?) ?? const []).whereType<Map>().toList();
+    final payments = ((order['payments'] as List?) ?? const []).whereType<Map>().toList();
+    pw.MemoryImage? logo;
+    try {
+      final data = await rootBundle.load('assets/frontend_public/fglogo.png');
+      logo = pw.MemoryImage(data.buffer.asUint8List());
+    } catch (_) {}
+    const small = pw.TextStyle(fontSize: 8);
+    final bold = pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold);
+    pw.Widget row(String a, String b, {pw.TextStyle? style}) => pw.Row(
+          mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+          crossAxisAlignment: pw.CrossAxisAlignment.start,
+          children: [
+            pw.Expanded(child: pw.Text(a, style: style ?? small)),
+            pw.SizedBox(width: 6),
+            pw.Text(b, style: style ?? small),
+          ],
+        );
+    pw.Widget line() => pw.Padding(
+        padding: const pw.EdgeInsets.symmetric(vertical: 3),
+        child: pw.Divider(height: 1, thickness: 0.5));
+    final code = (order['short_code'] ?? order['order_number'] ?? '').toString();
+    final doc = pw.Document();
+    doc.addPage(pw.Page(
+      pageFormat: _receiptFormat,
+      build: (_) => pw.Column(
+        crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+        children: [
+          if (logo != null) pw.Center(child: pw.SizedBox(height: 40, child: pw.Image(logo))),
+          pw.Center(child: pw.Text('FAMOUS GATES HOTELS', style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold))),
+          pw.Center(child: pw.Text('${order['outlet_name'] ?? ''}', style: small)),
+          pw.Center(child: pw.Text('Tel 0706 782 828', style: small)),
+          line(),
+          pw.Center(child: pw.Text('BILL #$code', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold))),
+          row('Order #:', '${order['order_number'] ?? '-'}'),
+          row('Date:', _dateTime(order['created_at'])),
+          row('Waiter:', '${order['waiter_resolved_name'] ?? order['waiter_name'] ?? '-'}'),
+          if ('${order['table_number'] ?? ''}'.isNotEmpty) row('Table:', '${order['table_number']}'),
+          if ('${order['room_number'] ?? ''}'.isNotEmpty) row('Room:', '${order['room_number']}'),
+          row('Customer:', '${order['customer_name'] ?? 'Walk-in'}'),
+          line(),
+          for (final it in items)
+            row('${it['quantity'] ?? it['qty'] ?? 1} x ${it['name'] ?? it['item_name'] ?? 'Item'}',
+                _fmt.format((double.tryParse('${it['quantity'] ?? it['qty'] ?? 1}') ?? 1) * (double.tryParse('${it['unit_price'] ?? it['price'] ?? 0}') ?? 0))),
+          line(),
+          row('TOTAL', _money(order['total_amount']), style: bold),
+          row('Paid', _money(order['amount_paid'])),
+          row('Balance', _money(order['balance_amount'])),
+          if (payments.isNotEmpty) line(),
+          for (final p in payments)
+            row('${p['payment_method'] ?? '-'}${'${p['reference'] ?? ''}'.isNotEmpty ? ' (${p['reference']})' : ''}', _money(p['amount'])),
+          line(),
+          pw.Center(child: pw.Text('Status: ${order['payment_status'] ?? order['status'] ?? ''}', style: small)),
+          pw.Center(child: pw.Text('Reprinted copy - thank you', style: small)),
+        ],
+      ),
+    ));
+    return doc.save();
+  }
+
+  Future<void> _printReceipt(Map<String, dynamic> order) async {
+    try {
+      final bytes = await _buildReceiptPdf(order);
+      await SilentPrinter.print(
+        onLayout: (_) async => Uint8List.fromList(bytes),
+        format: _receiptFormat,
+        name: 'Bill ${order['short_code'] ?? order['order_number'] ?? ''}',
+      );
+    } catch (e) {
+      _toast('Print failed: $e');
+    }
+  }
+
+  Future<void> _downloadReceipt(Map<String, dynamic> order) async {
+    try {
+      final bytes = await _buildReceiptPdf(order);
+      final dir = await getDownloadsDirectory() ?? await getApplicationDocumentsDirectory();
+      final code = '${order['short_code'] ?? order['order_number'] ?? order['id']}'.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+      final file = File('${dir.path}/FG_Receipt_$code.pdf');
+      await file.writeAsBytes(bytes, flush: true);
+      _toast('PDF saved to: ${file.path}');
+    } catch (e) {
+      _toast('Download failed: $e');
+    }
+  }
+
   Widget _buildOrderDetail(Map<String, dynamic> order) {
     final items = (order['items'] as List?) ?? const [];
     final payments = (order['payments'] as List?) ?? const [];
@@ -396,6 +504,20 @@ class _PosDeepDrillScreenState extends ConsumerState<PosDeepDrillScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          const SizedBox(height: 8),
+          Row(children: [
+            OutlinedButton.icon(
+              onPressed: () => _printReceipt(order),
+              icon: const Icon(Icons.print_outlined, size: 18),
+              label: const Text('Print receipt'),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: () => _downloadReceipt(order),
+              icon: const Icon(Icons.download_outlined, size: 18),
+              label: const Text('Download PDF'),
+            ),
+          ]),
           const SizedBox(height: 12),
           const Text('Identifiers',
               style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
