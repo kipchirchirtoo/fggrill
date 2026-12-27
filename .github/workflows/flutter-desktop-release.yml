@@ -192,6 +192,8 @@ jobs:
   build-android:
     name: Build Android APK
     runs-on: ubuntu-24.04
+    # Android must never block the Windows/Linux release (cashier stations run Windows).
+    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -226,7 +228,7 @@ jobs:
           BUILD_NUMBER="${{ github.run_number }}"
           perl -0pi -e "s/^version: .*/version: ${VERSION}+${BUILD_NUMBER}/m" pubspec.yaml
           flutter pub get
-          flutter build apk --release \
+          flutter build apk --release --android-skip-build-dependency-validation \
             --dart-define=MAIN_API_URL=https://api.hirall.com/api \
             --dart-define=PYTHON_SERVICES_URL=https://services.hirall.com
           mkdir -p dist
@@ -246,6 +248,7 @@ jobs:
       - build-linux
       - build-windows
       - build-android
+    if: ${{ !cancelled() && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -275,10 +278,12 @@ jobs:
         run: |
           gh release view "${TAG}" >/dev/null 2>&1 || \
             gh release create "${TAG}" --title "${TAG}" --notes ""
-          gh release upload "${TAG}" \
-            release-artifacts/famous-gates-linux-x64/FamousGates-*-linux-x64.deb \
-            release-artifacts/famous-gates-linux-x64/FamousGates-*-linux-x64.tar.gz \
-            release-artifacts/famous-gates-windows-x64/FamousGates-Setup-*-x64.exe \
-            release-artifacts/famous-gates-windows-x64/FamousGates-*-windows-x64-portable.zip \
-            release-artifacts/famous-gates-android/FamousGates-*-android.apk \
-            --clobber
+          shopt -s nullglob
+          FILES=(
+            release-artifacts/famous-gates-linux-x64/FamousGates-*-linux-x64.deb
+            release-artifacts/famous-gates-linux-x64/FamousGates-*-linux-x64.tar.gz
+            release-artifacts/famous-gates-windows-x64/FamousGates-Setup-*-x64.exe
+            release-artifacts/famous-gates-windows-x64/FamousGates-*-windows-x64-portable.zip
+            release-artifacts/famous-gates-android/FamousGates-*-android.apk
+          )
+          gh release upload "${TAG}" "${FILES[@]}" --clobber
