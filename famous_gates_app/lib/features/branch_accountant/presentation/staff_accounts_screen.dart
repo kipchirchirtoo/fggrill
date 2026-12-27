@@ -1,5 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
+import 'package:path_provider/path_provider.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -7,6 +12,9 @@ import 'package:printing/printing.dart';
 
 import '../../../core/utils/api_error_message.dart';
 import '../../../core/widgets/app_notifier.dart';
+import '../../../core/widgets/dashboard_shell.dart' show dashboardNavProvider;
+import '../../pos/domain/models.dart' show CartItem;
+import '../../templates/data/document_printer.dart';
 import '../data/repository.dart';
 import 'branch_payroll_screen.dart';
 import 'payroll_policies_screen.dart';
@@ -2803,11 +2811,199 @@ class _StaffAccountsScreenState extends ConsumerState<StaffAccountsScreen> {
                 ),
         ),
         actions: [
+          TextButton.icon(
+              onPressed: () => _printCreditBill(m, list, isKitchen),
+              icon: const Icon(Icons.print_outlined, size: 18),
+              label: const Text('Print')),
+          TextButton.icon(
+              onPressed: () => _downloadCreditBillPdf(m, list, isKitchen),
+              icon: const Icon(Icons.download_outlined, size: 18),
+              label: const Text('Download PDF')),
           TextButton(
               onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
         ],
       ),
     );
+  }
+
+  /// One normalised receipt line (name, qty, unit price, line total) from a
+  /// credit-bill content row — same key fallbacks the on-screen list uses.
+  ({String name, num qty, num unit, num total}) _creditLine(Map raw) {
+    final it = Map<String, dynamic>.from(raw);
+    final qty = _n(it, ['quantity', 'qty', 'variance_qty']);
+    final unit = _n(it, [
+      'unit_price', 'cost_price', 'selling_price', 'price', 'menu_price', 'retail_price'
+    ]);
+    final tot = _n(it, [
+      'total_price', 'variance_cost', 'line_total', 'total_amount', 'subtotal', 'total', 'amount'
+    ]);
+    final total = tot > 0 ? tot : (qty > 0 && unit > 0 ? qty * unit : unit);
+    return (
+      name: '${it['name'] ?? it['item_name'] ?? it['description'] ?? 'Item'}',
+      qty: qty > 0 ? qty : 1,
+      unit: unit,
+      total: total,
+    );
+  }
+
+  Future<void> _printCreditBill(Map m, List<Map> list, bool isKitchen) async {
+    try {
+      final nav = ref.read(dashboardNavProvider);
+      final lines = list.map(_creditLine).toList();
+      final items = lines.isEmpty
+          ? [
+              CartItem(
+                productId: 'credit',
+                name: _t(m, ['description', 'reason']).ifEmpty('Credit bill'),
+                unitPrice: _n(m, ['amount']).toDouble(),
+                qty: 1,
+              )
+            ]
+          : lines.map((l) {
+              final q = l.qty.round().clamp(1, 1000000);
+              return CartItem(
+                  productId: 'credit',
+                  name: l.name,
+                  unitPrice: l.total.toDouble() / q,
+                  qty: q);
+            }).toList();
+      await printCreditBillDocument(
+        ref,
+        branchName: nav.branchName,
+        branchId: nav.user?.branchId,
+        staffName: _staffName(m),
+        amount: _n(m, ['amount']),
+        items: items,
+        creditNumber: _t(m, ['bill_number']),
+        employeeId: _t(m, ['employee_id', 'employee_number']).ifEmpty(''),
+        department: _t(m, ['department']).ifEmpty(''),
+        cashierName: nav.user?.name,
+        sourceReference: _t(m, ['bill_number', 'id']),
+        createdAt: DateTime.tryParse(_t(m, ['bill_date', 'date', 'created_at'])),
+      );
+    } catch (error) {
+      _snack('Print failed: ${apiErrorMessage(error)}');
+    }
+  }
+
+  Future<void> _downloadCreditBillPdf(Map m, List<Map> list, bool isKitchen) async {
+    try {
+      final nav = ref.read(dashboardNavProvider);
+      final lines = list.map(_creditLine).toList();
+      final amount = _n(m, ['amount']);
+      final balance = _creditBalance(m);
+      final billNo = _t(m, ['bill_number', 'id']);
+      final when = _date(_t(m, ['bill_date', 'date', 'created_at']));
+      pw.MemoryImage? logo;
+      try {
+        final data = await rootBundle.load('assets/frontend_public/fglogo.png');
+        logo = pw.MemoryImage(data.buffer.asUint8List());
+      } catch (_) {}
+      const dark = PdfColor.fromInt(0xFF2D2F33);
+      const gold = PdfColor.fromInt(0xFFC9A227);
+      pw.Widget cell(String t, {bool right = false, bool bold = false, PdfColor? color}) =>
+          pw.Padding(
+            padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+            child: pw.Text(t,
+                textAlign: right ? pw.TextAlign.right : pw.TextAlign.left,
+                style: pw.TextStyle(
+                    fontSize: 10,
+                    fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal,
+                    color: color)),
+          );
+      final doc = pw.Document();
+      doc.addPage(pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(32),
+        build: (_) => [
+          pw.Row(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+            if (logo != null) pw.SizedBox(width: 56, height: 56, child: pw.Image(logo)),
+            pw.Spacer(),
+            pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.end, children: [
+              pw.Text('Famous Gates Hotels', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
+              pw.Text(nav.branchName, style: const pw.TextStyle(fontSize: 10)),
+              pw.Text('Tel 0706 782 828', style: const pw.TextStyle(fontSize: 9)),
+            ]),
+          ]),
+          pw.SizedBox(height: 8),
+          pw.Container(height: 3, color: gold),
+          pw.SizedBox(height: 14),
+          pw.Text(isKitchen ? 'KITCHEN VARIANCE CREDIT BILL' : 'STAFF CREDIT BILL',
+              style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold)),
+          pw.SizedBox(height: 10),
+          pw.Container(
+            padding: const pw.EdgeInsets.all(10),
+            decoration: pw.BoxDecoration(
+                border: pw.Border.all(color: PdfColors.grey500),
+                borderRadius: pw.BorderRadius.circular(6)),
+            child: pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
+              pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+                pw.Text('Staff: ${_staffName(m)}', style: const pw.TextStyle(fontSize: 11)),
+                pw.Text('Bill No: $billNo', style: const pw.TextStyle(fontSize: 11)),
+              ]),
+              pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+                pw.Text('Date: $when', style: const pw.TextStyle(fontSize: 11)),
+                pw.Text('Status: ${_statusText(m)}', style: const pw.TextStyle(fontSize: 11)),
+              ]),
+            ]),
+          ),
+          pw.SizedBox(height: 14),
+          if (lines.isEmpty)
+            pw.Text(_t(m, ['description', 'reason']).ifEmpty('Credit bill'),
+                style: const pw.TextStyle(fontSize: 11))
+          else
+            pw.Table(
+              border: pw.TableBorder.all(color: PdfColors.grey400, width: 0.5),
+              columnWidths: {
+                0: const pw.FlexColumnWidth(4),
+                1: const pw.FlexColumnWidth(1),
+                2: const pw.FlexColumnWidth(1.5),
+                3: const pw.FlexColumnWidth(1.5),
+              },
+              children: [
+                pw.TableRow(
+                    decoration: const pw.BoxDecoration(color: dark),
+                    children: [
+                      cell('Item', bold: true, color: PdfColors.white),
+                      cell('Qty', right: true, bold: true, color: PdfColors.white),
+                      cell('Unit (KES)', right: true, bold: true, color: PdfColors.white),
+                      cell('Total (KES)', right: true, bold: true, color: PdfColors.white),
+                    ]),
+                for (final l in lines)
+                  pw.TableRow(children: [
+                    cell(l.name),
+                    cell(l.qty % 1 == 0 ? l.qty.toInt().toString() : l.qty.toStringAsFixed(2), right: true),
+                    cell(l.unit > 0 ? _fmt2.format(l.unit) : '-', right: true),
+                    cell(_fmt2.format(l.total), right: true),
+                  ]),
+              ],
+            ),
+          pw.SizedBox(height: 12),
+          pw.Align(
+            alignment: pw.Alignment.centerRight,
+            child: pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.end, children: [
+              pw.Text('Bill total: ${_money(amount)}', style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
+              pw.Text('Balance: ${_money(balance)}', style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
+            ]),
+          ),
+          pw.SizedBox(height: 40),
+          pw.Row(mainAxisAlignment: pw.MainAxisAlignment.spaceBetween, children: [
+            pw.Text('Staff signature: ____________________', style: const pw.TextStyle(fontSize: 10)),
+            pw.Text('Accountant: ____________________', style: const pw.TextStyle(fontSize: 10)),
+          ]),
+        ],
+        footer: (ctx) => pw.Text('$billNo  -  Page ${ctx.pageNumber}/${ctx.pagesCount}',
+            style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey700)),
+      ));
+      final bytes = await doc.save();
+      final dir = await getDownloadsDirectory() ?? await getApplicationDocumentsDirectory();
+      final safe = '${_staffName(m)}_$billNo'.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+      final file = File('${dir.path}/FG_Credit_Bill_$safe.pdf');
+      await file.writeAsBytes(bytes, flush: true);
+      _snack('PDF saved to: ${file.path}');
+    } catch (error) {
+      _snack('Download failed: ${apiErrorMessage(error)}');
+    }
   }
 
   // ── Shared form primitives ─────────────────────────────────────────────────
