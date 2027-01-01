@@ -7408,24 +7408,49 @@ export const getMyStaffCreditBills = async (req: Request, res: Response, next: N
       new Date(b.payment_date || b.created_at).getTime() - new Date(a.payment_date || a.created_at).getTime()
     );
 
-    // 9. Compute financial totals
-    const totalCredited = allBills.reduce((sum, b) => sum + b.amount, 0);
-    const totalPaidOnBills = allBills.reduce((sum, b) => sum + b.paid_amount, 0);
-    const totalPaymentsReceived = allPaidBills.reduce((sum, p) => sum + Number(p.amount || 0), 0);
-    const totalSettled = Math.max(totalPaidOnBills, totalPaymentsReceived);
-    const outstandingBalance = Math.max(0, totalCredited - totalSettled);
+    // 9. Compute financial totals.
+    // Outstanding balance is a running debt: it is computed over ALL history and carries
+    // over month to month. Total credited / total settled and the bill + receipt lists are
+    // per calendar month (Kenya time), so they start again from 0 on the 1st. Unpaid bills
+    // from earlier months stay in the list until they are cleared. ?period=all shows everything.
+    const totalCreditedAll = allBills.reduce((sum, b) => sum + b.amount, 0);
+    const totalPaidOnBillsAll = allBills.reduce((sum, b) => sum + b.paid_amount, 0);
+    const totalPaymentsReceivedAll = allPaidBills.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const totalSettledAll = Math.max(totalPaidOnBillsAll, totalPaymentsReceivedAll);
+    const outstandingBalance = Math.max(0, totalCreditedAll - totalSettledAll);
+
+    const kenyaMonth = (value: any): string => {
+      const d = new Date(value);
+      if (!value || Number.isNaN(d.getTime())) return '';
+      return d.toLocaleString('sv-SE', { timeZone: 'Africa/Nairobi' }).slice(0, 7);
+    };
+    const currentMonth = kenyaMonth(new Date());
+    const showAll = String(req.query.period || '').toLowerCase() === 'all';
+    const monthBills = showAll
+      ? allBills
+      : allBills.filter((b: any) => kenyaMonth(b.bill_date || b.created_at) === currentMonth || Number(b.balance || 0) > 0.001);
+    const monthPaidBills = showAll
+      ? allPaidBills
+      : allPaidBills.filter((p: any) => kenyaMonth(p.payment_date || p.created_at) === currentMonth);
+    const totalCredited = showAll
+      ? totalCreditedAll
+      : allBills
+          .filter((b: any) => kenyaMonth(b.bill_date || b.created_at) === currentMonth)
+          .reduce((sum, b) => sum + b.amount, 0);
+    const totalSettled = showAll ? totalSettledAll : monthPaidBills.reduce((sum, p) => sum + Number(p.amount || 0), 0);
 
     res.json({
       success: true,
       data: {
         staff_name: staffName,
+        period: showAll ? 'all' : currentMonth,
         outstanding_balance: outstandingBalance,
         total_credited: totalCredited,
         total_paid: totalSettled,
         total_settled: totalSettled,
-        count: allBills.length,
-        bills: allBills,
-        paid_bills: allPaidBills,
+        count: monthBills.length,
+        bills: monthBills,
+        paid_bills: monthPaidBills,
       },
     });
   } catch (error) {

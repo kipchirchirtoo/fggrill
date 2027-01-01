@@ -76,6 +76,9 @@ function isNullifiedZeroPosOrder(order: any): boolean {
         const activeTotal = Number(item?.active_total ?? item?.line_total ?? 0);
         return item?.is_fully_voided === true
             || (activeQty <= 0 && activeTotal <= 0)
+            // A free (KES 0) line owes nothing, so a bill made only of free items must not
+            // block closing the shift (e.g. a menu item priced at 0 sold by mistake).
+            || (Number(item?.unit_price ?? item?.price ?? 0) <= 0 && activeTotal <= 0)
             || Number(item?.voided_qty || 0) >= Number(item?.quantity || item?.qty || 0);
     });
 }
