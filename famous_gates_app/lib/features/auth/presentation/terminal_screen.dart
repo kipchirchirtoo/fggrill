@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:phosphor_flutter/phosphor_flutter.dart';
 import 'package:famous_gates_app/core/widgets/app_notifier.dart';
+import 'package:famous_gates_app/core/widgets/new_year_greeting.dart';
 import 'package:famous_gates_app/core/widgets/safe_asset_image.dart';
 import '../domain/auth_notifier.dart';
 import '../domain/models.dart';
@@ -276,6 +277,7 @@ class TerminalScreen extends ConsumerWidget {
           'Terminal login role=${user.role} outlet=${user.outletType} route=$route');
       if (context.mounted) {
         ref.read(_terminalPinProvider.notifier).state = '';
+        NewYearGreeting.show(context, userName: user.name);
         context.go(route);
       }
     } catch (error) {

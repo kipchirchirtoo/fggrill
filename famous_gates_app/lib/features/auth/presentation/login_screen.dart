@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:famous_gates_app/core/widgets/app_notifier.dart';
+import 'package:famous_gates_app/core/widgets/new_year_greeting.dart';
 import 'package:famous_gates_app/core/widgets/safe_asset_image.dart';
 import '../../../core/theme/app_theme.dart';
 import '../domain/auth_notifier.dart';
@@ -59,7 +60,10 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
           .login(email, password, rememberMe: _rememberMe);
       final route = getUserHomeRoute(user);
       debugPrint('Backoffice login role=${user.role} route=$route');
-      if (mounted) context.go(route);
+      if (mounted) {
+        NewYearGreeting.show(context, userName: user.name);
+        context.go(route);
+      }
     } catch (error) {
       if (mounted) {
         AppNotifier.showSnackBar(
