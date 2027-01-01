@@ -55,7 +55,6 @@ import '../../features/driver/presentation/mobile/mobile_driver_screen.dart';
 import '../../features/director/presentation/mobile/mobile_director_screen.dart';
 import '../../features/branch_manager/presentation/mobile/mobile_manager_screen.dart';
 import '../../features/gm/presentation/mobile/mobile_gm_screen.dart';
-import '../../features/superadmin/presentation/mobile/mobile_superadmin_screen.dart';
 import '../utils/platform_utils.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
@@ -388,9 +387,9 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(path: '/admin', builder: (context, state) => const AdminScreen()),
       GoRoute(
           path: '/superadmin',
-          builder: (context, state) => AppPlatform.isMobile
-              ? const MobileSuperAdminScreen()
-              : const SuperAdminScreen()),
+          // Same responsive screen on phone and desktop: it switches to a bottom
+          // nav + full section drawer below 768px, so phones get every section.
+          builder: (context, state) => const SuperAdminScreen()),
       ..._superAdminSectionRoutes,
       GoRoute(
           path: '/accounting',
