@@ -1725,6 +1725,37 @@ export const startShift = async (
             );
         }
 
+        // Only one cashier may run the restaurant station at a time: a second
+        // restaurant cashier cannot open until the first has closed their shift
+        // (and settled every bill), so each sale belongs to exactly one shift.
+        if (stationTypesForCashierRole(targetUser.role, targetBranchId).includes('restaurant')) {
+            const { data: branchOpenShifts, error: branchOpenError } = await supabase
+                .from('cashier_shift_logs')
+                .select('id, cashier_id, cashier_name, shift_number')
+                .eq('branch_id', targetBranchId)
+                .in('status', ['pending_open', 'open'])
+                .neq('cashier_id', targetCashierId);
+            if (branchOpenError) throw branchOpenError;
+            const otherIds = (branchOpenShifts || []).map((row: any) => row.cashier_id).filter(Boolean);
+            if (otherIds.length) {
+                const { data: otherUsers, error: otherUsersError } = await supabase
+                    .from('users')
+                    .select('id, role')
+                    .in('id', otherIds);
+                if (otherUsersError) throw otherUsersError;
+                const otherRoleById = new Map((otherUsers || []).map((u: any) => [String(u.id), u.role]));
+                const blocking = (branchOpenShifts || []).find((row: any) =>
+                    stationTypesForCashierRole(otherRoleById.get(String(row.cashier_id)), targetBranchId).includes('restaurant')
+                );
+                if (blocking) {
+                    throw new AppError(
+                        `Cannot open shift: ${(blocking as any).cashier_name || 'another restaurant cashier'} still has an open shift (${(blocking as any).shift_number || 'open'}) on the restaurant. They must settle all bills and close it first.`,
+                        409
+                    );
+                }
+            }
+        }
+
         // Generate shift number
         const { data: shiftNumber, error: numberError } = await supabase
             .rpc('generate_shift_number', { p_branch_id: targetBranchId });
@@ -2203,7 +2234,11 @@ export const closeShift = async (
         const canCloseRestaurant = !ownerStationRestricted || ownerOutletTypes.has('restaurant');
         const canCloseBar = !ownerStationRestricted || Array.from(ownerOutletTypes).some(isBarStationType);
 
-        // POS shift orders: only the outlets this cashier runs.
+        // POS shift orders: only the outlets this cashier runs. Counts EVERY open
+        // POS shift on those outlets (not just ones opened by this cashier): the
+        // close sweep below closes them all, so an unpaid bill on a colleague's
+        // shift must block the close too — otherwise it is stranded and rolled
+        // into the next shift, breaking shift-based sales reports.
         const { data: branchPosOutlets } = await supabase
             .from('pos_outlets')
             .select('id, outlet_type, branch_id, name')
@@ -2221,7 +2256,6 @@ export const closeShift = async (
                 .from('pos_outlet_shifts')
                 .select('id')
                 .eq('branch_id', shift.branch_id)
-                .eq('cashier_id', shift.cashier_id)
                 .eq('status', 'open')
                 .in('outlet_id', allowedOutletIds);
             const ownerPosShiftIds = (ownerPosShifts || [])
