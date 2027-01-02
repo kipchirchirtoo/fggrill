@@ -136,6 +136,7 @@ class PrintService {
     String? paybillNumber,
     String? paybillAccount,
     String? duplicateLabel,
+    DateTime? orderPlacedAt,
   }) async {
     final billCode = (publicCode ?? '').trim();
     // Sotik prints as KLUB DIAMOND with nothing of FamousGate on it.
@@ -187,6 +188,9 @@ class PrintService {
         'paybill_number': paybillNumber,
         'paybill_account': paybillAccount,
         'duplicate_label': duplicateLabel,
+        if (orderPlacedAt != null)
+          'order_placed': DateFormat('MM/dd/yyyy, hh:mm:ss a')
+              .format(_toKenyaTime(orderPlacedAt)),
       };
 
       final success = await _printViaPythonService(receiptData);
@@ -302,6 +306,11 @@ class PrintService {
                 _infoRow('Printed:', printedStr),
               ] else
                 _infoRow('Printed:', printedStr),
+              if (orderPlacedAt != null)
+                _infoRow(
+                    'Order placed:',
+                    DateFormat('MM/dd/yyyy, hh:mm:ss a')
+                        .format(_toKenyaTime(orderPlacedAt))),
               if (tableNumber != null && tableNumber.trim().isNotEmpty)
                 _infoRow('Table:', tableNumber.trim()),
               if (roomNumber != null && roomNumber.trim().isNotEmpty)

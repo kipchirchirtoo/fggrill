@@ -28,6 +28,26 @@ Future<void> printCustomerDocument(
   String? duplicateLabel,
   List<MapEntry<String, String>>? extraKvRows,
 }) async {
+  // A customer bill is dated with the moment it is PRINTED, and says separately when the
+  // order was placed. Callers pass the order time in sale.createdAt; without this a tab
+  // opened before midnight and billed after midnight printed yesterday's date.
+  final isBillDocument = templateKey == 'customer_bill';
+  final orderPlacedAt = sale.createdAt;
+  if (isBillDocument) {
+    sale = SaleResult(
+      transactionId: sale.transactionId,
+      createdAt: DateTime.now(),
+      receiptNumber: sale.receiptNumber,
+      cashierName: sale.cashierName,
+      total: sale.total,
+      paymentMethod: sale.paymentMethod,
+      offlineQueued: sale.offlineQueued,
+    );
+    extraKvRows = [
+      ...?extraKvRows,
+      MapEntry('Order placed:', _dateString(orderPlacedAt)),
+    ];
+  }
   final branding = _customerDocumentBranding(
     branchId: branchId,
     branchName: branchName,
@@ -94,6 +114,7 @@ Future<void> printCustomerDocument(
     paybillNumber: doc?.paybillNumber,
     paybillAccount: doc?.paybillAccount,
     duplicateLabel: duplicateLabel,
+    orderPlacedAt: isBillDocument ? orderPlacedAt : null,
   );
 }
 

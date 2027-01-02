@@ -454,6 +454,10 @@ class ThermalPrinter:
             # last print is always on the bill for accountability.
             printed_dt = _now_kenya()
             p.text(f"PRINTED: {printed_dt.strftime('%I:%M:%S %p %m/%d/%Y')}\n")
+            # When the order was placed (the bill's own date above is the print date).
+            order_placed = str(receipt_data.get('order_placed') or '').strip()
+            if order_placed:
+                p.text(f"ORDER PLACED: {order_placed}\n")
             p.text("\n")
             
             # === ITEMS ===
